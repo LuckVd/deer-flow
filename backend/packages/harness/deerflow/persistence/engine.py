@@ -320,7 +320,11 @@ async def init_engine_from_config(config) -> None:
         pool_size=config.pool_size,
         pool_recycle=config.pool_recycle,
         command_timeout=config.command_timeout,
-        sqlite_dir=config.sqlite_dir if config.backend == "sqlite" else "",
+        # Resolve the directory exactly like ``app_sqlalchemy_url`` resolves
+        # the database file, so the bootstrap makedirs cannot create (or
+        # miss) a CWD-relative directory while the URL points inside
+        # DEER_FLOW_HOME (issue #8797).
+        sqlite_dir=config._resolved_sqlite_dir if config.backend == "sqlite" else "",
         postgres_schema=config.postgres_schema if config.backend == "postgres" else "",
     )
 

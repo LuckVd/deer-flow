@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
@@ -270,10 +271,21 @@ class DatabaseConfig(BaseModel):
 
     @property
     def _resolved_sqlite_dir(self) -> str:
-        """Resolve sqlite_dir to an absolute path (relative to CWD)."""
-        from pathlib import Path
+        """Resolve sqlite_dir to an absolute path.
 
-        return str(Path(self.sqlite_dir).resolve())
+        Relative values resolve against ``DEER_FLOW_HOME`` when it is set, so
+        the same home always opens the same database file regardless of the
+        process working directory (issue #8797: resolving against the CWD
+        silently opened a fresh database whose startup sweep deleted existing
+        project storage). Without ``DEER_FLOW_HOME`` the historical
+        CWD-relative layout is unchanged.
+        """
+        path = Path(self.sqlite_dir)
+        if not path.is_absolute():
+            home = os.getenv("DEER_FLOW_HOME")
+            if home:
+                path = Path(home) / path
+        return str(path.resolve())
 
     @property
     def sqlite_path(self) -> str:

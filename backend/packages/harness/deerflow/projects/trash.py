@@ -14,6 +14,13 @@ purge for expired rows, then reconciles storage (``.staging`` and
 unreferenced files older than 24 hours only) and detects — never deletes —
 rows whose content is missing or size-mismatched (§15.17).
 
+Before collecting orphans the sweep reconciles against the database it is
+actually talking to (issue #8797): a user with no document rows in this
+database — e.g. the default relative ``sqlite_dir`` opened a brand-new
+database from another working directory against a shared ``DEER_FLOW_HOME``
+— cannot have their storage treated as orphans, so only ``.staging`` is
+cleaned for them and the mismatch is logged as a warning.
+
 Every filesystem touch is offloaded through ``run_file_io``; the blocking-IO
 anchors in ``tests/blocking_io/test_project_trash.py`` pin that.
 """
@@ -193,15 +200,16 @@ class SweepReport:
     content_missing: list[str] = field(default_factory=list)
 
 
-def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], cutoff_ts: float, report: SweepReport) -> None:
+def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], cutoff_ts: float, report: SweepReport, collect_orphans: bool = True) -> None:
     """Worker-thread: storage reconciliation under one ``documents/`` directory.
 
-    Removes ``.staging/*`` entries and unreferenced files older than the
-    24-hour guard; a row's namespace (active or trashed, even after restore
+    Removes ``.staging/*`` entries and, unless the fresh-database guard set
+    ``collect_orphans=False``, unreferenced files older than the 24-hour
+    guard; a row's namespace (active or trashed, even after restore
     re-pointed it to another project) is protected in full (§8.3). Empty
-    parents are rmdir'd best-effort. Nothing younger is ever collected.
-    ``documents_dir`` must be resolved, like the protected namespaces it is
-    compared against.
+    parents are rmdir'd best-effort (only when collecting). Nothing younger
+    is ever collected. ``documents_dir`` must be resolved, like the
+    protected namespaces it is compared against.
     """
     staging = documents_dir / ".staging"
     if staging.is_dir():
@@ -219,6 +227,8 @@ def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], c
                 logger.warning("Staging sweep could not remove %s; skipping", entry, exc_info=True)
                 continue
             report.staging_removed += 1
+    if not collect_orphans:
+        return
     for dirpath, dirnames, filenames in os.walk(documents_dir):
         current = Path(dirpath)
         # Never descend into protected namespaces or .staging.
@@ -265,14 +275,36 @@ def _reconcile_storage(paths: Paths, *, user_id: str | None, rows: list[dict], g
         projects_root = paths.user_projects_dir(uid)
         if not projects_root.is_dir():
             continue
+        # Fresh-database guard (issue #8797): this database having no rows
+        # for a user means it cannot vouch for the files already in their
+        # project storage — the database may be brand-new (the default
+        # relative ``sqlite_dir`` resolves per working directory) while the
+        # storage is shared and full of active documents. Trusting that
+        # emptiness would collect every original as an "orphan", so only
+        # staging is cleaned for such users and the mismatch is logged.
+        collect_orphans = uid in protected_by_user
+        has_documents = False
         for project_dir in sorted(projects_root.iterdir()):
             documents_dir = project_dir / "documents"
             if documents_dir.is_dir():
+                has_documents = True
                 # Protected namespaces come from ``project_document_path``, which
                 # resolves symlinks. Walking an unresolved root through a
                 # symlinked ``.deer-flow``, ``users/`` or ``projects/`` would match
                 # none of them and collect live originals as orphans.
-                _sweep_project_documents_dir(documents_dir.resolve(), protected=protected_by_user.get(uid, set()), cutoff_ts=cutoff_ts, report=report)
+                _sweep_project_documents_dir(
+                    documents_dir.resolve(),
+                    protected=protected_by_user.get(uid, set()),
+                    cutoff_ts=cutoff_ts,
+                    report=report,
+                    collect_orphans=collect_orphans,
+                )
+        if has_documents and not collect_orphans:
+            logger.warning(
+                "Trash reconciliation skipped orphan collection for user %s: the database has no document rows for them, so it cannot vouch for their existing project storage "
+                "(e.g. a fresh database opened from another working directory against a shared home); only .staging was cleaned",
+                uid,
+            )
 
 
 def _parse_iso(value: object) -> datetime | None:
@@ -333,6 +365,13 @@ async def run_trash_retention_sweep(
     while reconciliation is O(all rows + all files) and only bounds external
     interference and orphaned staging behind the 24-hour guard. The retention
     guarantee itself (expired rows become purgeable) is unaffected.
+
+    Orphan collection is guarded by database consistency (issue #8797): a
+    swept user with no document rows in this database has their storage
+    reconciled staging-only, because a database that knows no rows — a
+    fresh one opened from another working directory against a shared
+    ``DEER_FLOW_HOME`` — must never get existing documents collected as
+    orphans.
     """
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(days=retention_days)

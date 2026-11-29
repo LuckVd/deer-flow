@@ -10,6 +10,7 @@ Tests:
 
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -33,6 +34,41 @@ class TestDatabaseConfig:
         # Backward-compatible aliases point to the same file
         assert c.checkpointer_sqlite_path == c.sqlite_path
         assert c.app_sqlite_path == c.sqlite_path
+
+    def test_relative_sqlite_dir_resolves_against_deer_flow_home(self, monkeypatch, tmp_path):
+        """Issue #8797 regression: with the same ``DEER_FLOW_HOME``, the
+        default relative ``sqlite_dir`` must resolve to the same database
+        file from any working directory. Resolving against the process CWD
+        instead silently opens a fresh database next to existing project
+        storage, whose startup sweep then deletes active documents."""
+        home = tmp_path / "home"
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        monkeypatch.setenv("DEER_FLOW_HOME", str(home))
+
+        monkeypatch.chdir(dir_a)
+        from_a = DatabaseConfig(backend="sqlite").sqlite_path
+        monkeypatch.chdir(dir_b)
+        from_b = DatabaseConfig(backend="sqlite").sqlite_path
+
+        assert from_a == from_b
+        assert Path(from_a) == home / ".deer-flow" / "data" / "deerflow.db"
+
+    def test_relative_sqlite_dir_without_home_stays_cwd_relative(self, monkeypatch, tmp_path):
+        """Without ``DEER_FLOW_HOME`` the default layout is unchanged:
+        relative sqlite_dir values resolve against the working directory."""
+        monkeypatch.delenv("DEER_FLOW_HOME", raising=False)
+        monkeypatch.chdir(tmp_path)
+
+        default = DatabaseConfig(backend="sqlite").sqlite_path
+        explicit = DatabaseConfig(backend="sqlite", sqlite_dir="rel-data").sqlite_path
+        absolute = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "abs-data")).sqlite_path
+
+        assert Path(default) == tmp_path / ".deer-flow" / "data" / "deerflow.db"
+        assert Path(explicit) == tmp_path / "rel-data" / "deerflow.db"
+        assert Path(absolute) == tmp_path / "abs-data" / "deerflow.db"
 
     def test_app_sqlalchemy_url_sqlite(self):
         c = DatabaseConfig(backend="sqlite", sqlite_dir="./data")

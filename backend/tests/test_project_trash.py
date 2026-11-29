@@ -481,6 +481,51 @@ class TestRetentionSweep:
         assert not orphan_old.exists()
         assert protected.exists()
 
+    async def test_fresh_database_against_existing_storage_never_collects_orphans(self, env, tmp_path, caplog):
+        """Issue #8797 regression: opening a fresh SQLite database against an
+        existing project storage directory (what the default relative
+        ``sqlite_dir`` yields when the Gateway starts from another working
+        directory with the same ``DEER_FLOW_HOME``) must not treat the files
+        already there as orphans. The reconciliation guard skips orphan
+        collection for users with no document rows in the database — only
+        ``.staging`` is cleaned — and logs a warning about the mismatch."""
+        # Install "A": rows + files under the shared home, one project per
+        # user, plus a fresh control document and aged staging junk.
+        p1 = await env.projects.create(name="P1", user_id=_USER)
+        p2 = await env.projects.create(name="P2", user_id="u2")
+        old_a = await _add(env, p1["id"], name="old-a.txt", data=b"old-a")
+        old_b = await _add(env, p2["id"], name="old-b.txt", data=b"old-b", user_id="u2")
+        fresh = await _add(env, p1["id"], name="new.txt", data=b"new")
+        original_a = original_file_path(env.paths, user_id=_USER, row=old_a)
+        original_b = original_file_path(env.paths, user_id="u2", row=old_b)
+        original_fresh = original_file_path(env.paths, user_id=_USER, row=fresh)
+        _age(original_a, hours=48)
+        _age(original_b, hours=48)
+        staging = env.paths.project_documents_dir(_USER, p1["id"]) / ".staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        old_staging = staging / "abandoned"
+        old_staging.write_bytes(b"x")
+        _age(old_staging, hours=25)
+
+        # Install "B": a brand-new database file (same storage root), so the
+        # sweep's repository knows no document rows at all.
+        await close_engine()
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'b-data' / 'deerflow.db'}", sqlite_dir=str(tmp_path / "b-data"))
+        repo_b = ProjectDocumentRepository(get_session_factory())
+
+        with caplog.at_level(logging.WARNING):
+            report = await run_trash_retention_sweep(repo_b, env.paths, retention_days=30, user_id=None)
+
+        # Nothing older than the guard may be collected against a database
+        # that cannot vouch for the storage; staging is still cleaned.
+        assert report.orphans_removed == 0
+        assert report.staging_removed == 1
+        assert original_a.read_bytes() == b"old-a"
+        assert original_b.read_bytes() == b"old-b"
+        assert original_fresh.read_bytes() == b"new"
+        assert old_staging.exists() is False
+        assert any("orphan" in record.message.lower() for record in caplog.records)
+
     async def test_reconciliation_free_sweep_purges_but_skips_the_scan(self, env):
         """§8.3 debounce support: include_reconciliation=False keeps the
         expiry purge (the retention guarantee) and skips the O(rows + files)
@@ -512,6 +557,9 @@ class TestRetentionSweep:
 
     async def test_fully_collected_namespace_tree_is_rmdired(self, env):
         project = await env.projects.create(name="P", user_id=_USER)
+        # An anchor row: the database vouches for this user, so orphan
+        # collection runs (issue #8797 guard keeps row-less users untouched).
+        await _add(env, project["id"], name="anchor.txt", data=b"anchor")
         documents_dir = env.paths.project_documents_dir(_USER, project["id"])
         ghost_ns = documents_dir / "cd" / ("cd" * 32) / "ghost"
         (ghost_ns / "original").mkdir(parents=True)
@@ -525,6 +573,34 @@ class TestRetentionSweep:
         assert not ghost_ns.exists()
         assert not ghost_ns.parent.exists()
         assert documents_dir.is_dir()
+
+    async def test_user_without_document_rows_is_guarded_from_orphan_collection(self, env, caplog):
+        """Issue #8797 guard: a user with no document rows in the database is
+        not a trustworthy emptiness — their storage is never collected, not
+        even unreferenced trees past the guard, and empty parents are not
+        rmdir'd either; only staging is cleaned, with a warning."""
+        project = await env.projects.create(name="P", user_id=_USER)
+        documents_dir = env.paths.project_documents_dir(_USER, project["id"])
+        ghost_ns = documents_dir / "cd" / ("cd" * 32) / "ghost"
+        (ghost_ns / "original").mkdir(parents=True)
+        stale = ghost_ns / "original" / "stale.bin"
+        stale.write_bytes(b"x")
+        _age(stale, hours=25)
+        staging = documents_dir / ".staging"
+        staging.mkdir()
+        old_staging = staging / "old"
+        old_staging.write_bytes(b"x")
+        _age(old_staging, hours=25)
+
+        with caplog.at_level(logging.WARNING):
+            report = await run_trash_retention_sweep(env.docs, env.paths, retention_days=30, user_id=_USER)
+
+        assert report.orphans_removed == 0
+        assert stale.exists()
+        assert ghost_ns.is_dir()
+        assert report.staging_removed == 1
+        assert not old_staging.exists()
+        assert any("orphan" in record.message.lower() for record in caplog.records)
 
     @pytest.mark.parametrize("sweep_user", [_USER, None], ids=["lazy", "startup"])
     @pytest.mark.parametrize("linked", [".deer-flow", "users", f"users/{_USER}", f"users/{_USER}/projects"])
