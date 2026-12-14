@@ -681,6 +681,27 @@ class TestSkillInstallation:
         with pytest.raises(FileNotFoundError):
             c.install_skill("/nonexistent/skill.skill")
 
+    def test_update_skill_notifies_peers_user_scoped(self, client, tmp_path):
+        """Updating a custom skill publishes a user-scoped reset for peers."""
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        archive = self._make_skill_zip(tmp_path)
+        peer = SharedResetMarkerTracker(SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        assert peer.poll() is None
+
+        assert client.install_skill(archive)["success"] is True
+        assert peer.poll() is not None  # the install already published
+        assert peer.poll() is None  # consumed
+
+        result = client.update_skill("test-e2e-skill", enabled=False)
+        assert result["enabled"] is False
+
+        change = peer.poll()
+        assert change is not None
+        assert change.user_ids == {get_effective_user_id()}
+
 
 # ---------------------------------------------------------------------------
 # Step 10: Configuration management (no LLM needed)
@@ -813,6 +834,99 @@ class TestConfigManagement:
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
         with pytest.raises(ValueError, match="not found"):
             c.update_skill("nonexistent-skill-xyz", enabled=True)
+
+    def _writable_extensions_config(self, tmp_path, monkeypatch):
+        """Isolated extensions_config.json + reloaded singleton, as the update tests need."""
+        config_file = tmp_path / "extensions_config.json"
+        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}, "middlewares": ["pkg:Middleware"]}))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
+
+        from deerflow.config.extensions_config import reload_extensions_config
+
+        reload_extensions_config()
+        return config_file
+
+    def test_update_skill_notifies_peer_gateway(self, e2e_env, tmp_path, monkeypatch):
+        """update_skill() publishes the shared reset marker peer gateways poll for."""
+        self._writable_extensions_config(tmp_path, monkeypatch)
+
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+
+        peer = SharedResetMarkerTracker(SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        assert peer.poll() is None
+
+        c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
+        c._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
+
+        skills = c.list_skills()
+        if not skills["skills"]:
+            pytest.skip("No skills available for testing")
+        target = skills["skills"][0]
+        category = getattr(target["category"], "value", target["category"])
+        if category != "public":
+            pytest.skip("Expected a PUBLIC skill for the global-reset path")
+        skill_name = target["name"]
+
+        result = c.update_skill(skill_name, enabled=False)
+        assert result["enabled"] is False
+        assert c._agent_cache is None
+
+        change = peer.poll()
+        assert change is not None
+        assert change.user_ids is None  # PUBLIC: peers invalidate all users
+
+    def test_update_skill_notifies_peers_despite_local_cache_failure(self, e2e_env, tmp_path, monkeypatch, caplog):
+        """A failed local cache refresh still publishes the shared reset."""
+        config_file = self._writable_extensions_config(tmp_path, monkeypatch)
+
+        from deerflow.agents.lead_agent import prompt
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+
+        tracker = SharedResetMarkerTracker(SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        assert tracker.poll() is None
+
+        failure = RuntimeError("local cache unavailable")
+        monkeypatch.setattr(prompt, "clear_skills_system_prompt_cache", MagicMock(side_effect=failure))
+
+        c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
+        skills = c.list_skills()
+        if not skills["skills"]:
+            pytest.skip("No skills available for testing")
+        target = skills["skills"][0]
+        category = getattr(target["category"], "value", target["category"])
+        if category != "public":
+            pytest.skip("Expected a PUBLIC skill for the global-reset path")
+
+        result = c.update_skill(target["name"], enabled=False)
+        assert result["enabled"] is False
+
+        assert any("Failed to invalidate skills prompt cache" in record.getMessage() for record in caplog.records)
+        marker, _ = SKILLS_CACHE_RESET_MARKER.read(config_file)
+        assert marker is not None and marker.user_id is None
+
+    def test_update_skill_preserves_success_when_marker_cannot_be_written(self, e2e_env, tmp_path, monkeypatch, caplog):
+        """A failed shared-reset publication does not fail the update."""
+        config_file = self._writable_extensions_config(tmp_path, monkeypatch)
+
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER, SkillCacheResetPublishError
+
+        # A directory at the marker path prevents the atomic file replacement.
+        SKILLS_CACHE_RESET_MARKER.path_for(config_file).mkdir()
+
+        c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
+        skills = c.list_skills()
+        if not skills["skills"]:
+            pytest.skip("No skills available for testing")
+        skill_name = skills["skills"][0]["name"]
+
+        result = c.update_skill(skill_name, enabled=False)
+        assert result["enabled"] is False
+        written = json.loads(config_file.read_text())
+        assert written["middlewares"] == ["pkg:Middleware"]
+
+        assert any(record.exc_info and isinstance(record.exc_info[1], SkillCacheResetPublishError) for record in caplog.records)
 
 
 # ---------------------------------------------------------------------------

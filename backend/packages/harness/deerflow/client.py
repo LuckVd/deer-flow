@@ -1718,14 +1718,16 @@ class DeerFlowClient:
         # what ``routers/skills.py::update_skill`` does — without this the
         # cached enabled-state would stay stale until process restart. See
         # review feedback on PR #3889.
+        skill_category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
+        local_cache_invalidated = False
         try:
             from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
 
-            skill_category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
             if skill_category_value == SkillCategory.PUBLIC.value:
                 clear_skills_system_prompt_cache()
             else:
                 invalidate_user_skill_cache(get_effective_user_id())
+            local_cache_invalidated = True
         except Exception as exc:
             # Don't let cache-invalidation failures mask the actual write
             # success — log and continue. The stale-cache window is bounded
@@ -1735,6 +1737,25 @@ class DeerFlowClient:
             logging.getLogger(__name__).warning("Failed to invalidate skills prompt cache after update_skill: %s", exc)
 
         self.reset_agent()
+
+        # Peer Gateway processes poll the shared reset marker on every
+        # prompt-cache lookup, so a state change that is not published leaves
+        # them serving a stale enabled-state until restart. Scope mirrors the
+        # Gateway ``PUT /skills`` route: PUBLIC skills publish a global reset
+        # (``user_id=None``), CUSTOM/LEGACY a user-scoped one, matching the
+        # local invalidation above. A failed publication is logged but never
+        # masks the update that already succeeded, and
+        # ``local_cache_invalidated=False`` makes the publisher apply its own
+        # reset on the next poll when the local refresh failed.
+        try:
+            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
+
+            publish_skills_cache_reset(
+                user_id=None if skill_category_value == SkillCategory.PUBLIC.value else get_effective_user_id(),
+                local_cache_invalidated=local_cache_invalidated,
+            )
+        except Exception:
+            logger.warning("Skill updated, but the shared skill cache reset could not be published", exc_info=True)
 
         updated = next((s for s in storage.load_skills(enabled_only=False) if s.name == name), None)
         if updated is None:
