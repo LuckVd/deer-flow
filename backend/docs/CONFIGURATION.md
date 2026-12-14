@@ -2297,6 +2297,16 @@ If a Service survives deletion of its old Pod, a later create repairs the
 missing Pod. A failed capacity read other than a Pod-not-found response remains
 an error and does not authorize replacement.
 
+The provisioner records what it forwards: every Pod build logs a
+`sandbox.provision_requested` line with `env.count` (entries received in the
+request), `env.applied` (entries rendered into the Pod), `dropped_keys`
+(sorted names the provisioner skipped, which also covers direct callers that
+bypass the Gateway), and `keys_hash`, a stable hash of the sorted key set that
+reached the Pod, so recreations of one configuration can be compared from
+logs. The Gateway logs the names of the `PROVISIONER_OWNED_ENVIRONMENT_KEYS`
+it trims before forwarding. Both records carry key names only, never values:
+these entries commonly hold credentials.
+
 ### Building a Custom AIO Sandbox Image
 
 `AioSandboxProvider` talks to the sandbox container through the `agent-sandbox` SDK. The Dockerfile for the default `enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest` image is not part of this repository; DeerFlow treats that image as an upstream AIO sandbox runtime.
