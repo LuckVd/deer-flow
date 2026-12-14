@@ -146,6 +146,13 @@ def operator_provisioner_environment(environment: Mapping[str, str] | None) -> d
     and ``RemoteSandboxBackend`` both go through this function; a map that one
     of them publishes and the other trims would drift.
     """
+    dropped_keys = sorted(name for name in (environment or {}) if name in PROVISIONER_OWNED_ENVIRONMENT_KEYS)
+    if dropped_keys:
+        # The operator value is discarded in favor of the provider-composed
+        # dedicated request field, which otherwise looks applied while the Pod
+        # runs a different value. Key names only: these entries commonly carry
+        # credentials.
+        logger.info("sandbox.environment trimmed before forwarding to provisioner: dropped_keys=%s", dropped_keys)
     return {name: value for name, value in (environment or {}).items() if name not in PROVISIONER_OWNED_ENVIRONMENT_KEYS}
 
 

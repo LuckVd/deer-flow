@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import hashlib
 import ipaddress
 import logging
 import ntpath
@@ -1350,6 +1351,16 @@ def _pod_environment_value(value: str) -> str:
     return value.replace("$", "$$")
 
 
+def _sandbox_environment_keys_hash(environment: dict[str, str] | None) -> str:
+    """Return a stable hash of the sorted ``sandbox.environment`` keys that reach the Pod.
+
+    Only key names enter the hash, never values, so an operator can compare
+    sandbox recreations from logs without exposing the configured entries.
+    """
+    applied_keys = sorted(name for name in (environment or {}) if name not in RESERVED_SANDBOX_ENVIRONMENT_KEYS)
+    return hashlib.sha256("\x00".join(applied_keys).encode("utf-8")).hexdigest()[:16]
+
+
 def _build_pod(
     sandbox_id: str,
     thread_id: str,
@@ -1385,10 +1396,25 @@ def _build_pod(
                 value=_pod_environment_value(LARK_BROKER_URL),
             )
         )
-    for name, value in sorted((environment or {}).items()):
+    sandbox_environment = environment or {}
+    dropped_environment_keys = sorted(name for name in sandbox_environment if name in RESERVED_SANDBOX_ENVIRONMENT_KEYS)
+    for name, value in sorted(sandbox_environment.items()):
         if name in RESERVED_SANDBOX_ENVIRONMENT_KEYS:
             continue
         sandbox_env.append(k8s_client.V1EnvVar(name=name, value=_pod_environment_value(value)))
+    # ``sandbox.environment`` is operator-facing and is trimmed here a second
+    # time after the Gateway's own trim, which direct and custom callers skip.
+    # Record the outcome so a value that looks applied but was dropped — or
+    # silently replaced by a dedicated request field — is visible. Key names
+    # only: these entries commonly carry credentials.
+    logger.info(
+        "sandbox.provision_requested sandbox=%s env.count=%d env.applied=%d dropped_keys=%s keys_hash=%s",
+        sandbox_id,
+        len(sandbox_environment),
+        len(sandbox_environment) - len(dropped_environment_keys),
+        dropped_environment_keys,
+        _sandbox_environment_keys_hash(sandbox_environment),
+    )
     return k8s_client.V1Pod(
         metadata=k8s_client.V1ObjectMeta(
             name=_pod_name(sandbox_id),

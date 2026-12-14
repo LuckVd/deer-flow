@@ -315,6 +315,72 @@ def test_provisioner_keeps_its_own_environment_keys(monkeypatch, provisioner_mod
     assert env["DISABLE_VNC"] == "true"
 
 
+def test_provisioner_records_reserved_key_drop_in_provision_requested_event(monkeypatch, provisioner_module, caplog) -> None:
+    """A request carrying a reserved key records the name, never the value (#9295)."""
+    core = _RecordingCoreV1(event_loop_thread_id=-1, ready_after_service_reads={"sandbox-event": 1})
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with caplog.at_level(logging.INFO):
+        provisioner_module.create_sandbox(
+            provisioner_module.CreateSandboxRequest(
+                sandbox_id="sandbox-event",
+                thread_id="thread-1",
+                max_bash_sessions=50,
+                environment={
+                    "AIO_BASH_MAX_SESSIONS": "80",
+                    "LOG_LEVEL": "debug",
+                    "HTTP_PROXY": "http://proxy:3128",
+                },
+            )
+        )
+
+    messages = [record.getMessage() for record in caplog.records if record.getMessage().startswith("sandbox.provision_requested")]
+    assert len(messages) == 1
+    message = messages[0]
+    assert "env.count=3" in message
+    assert "env.applied=2" in message
+    assert "dropped_keys=['AIO_BASH_MAX_SESSIONS']" in message
+    assert "keys_hash=" in message
+    # Key names only: neither the dropped value nor any configured value may leak.
+    assert "'80'" not in message
+    assert "debug" not in message
+    assert "http://proxy:3128" not in message
+    pod = core.created_pod_specs["sandbox-event"]
+    env = {item.name: item.value for item in (pod.spec.containers[0].env or [])}
+    assert env["AIO_BASH_MAX_SESSIONS"] == "50"  # from the dedicated request field
+    assert env["LOG_LEVEL"] == "debug"
+    assert env["HTTP_PROXY"] == "http://proxy:3128"
+
+
+def test_provisioner_provision_requested_event_matches_when_no_key_is_dropped(monkeypatch, provisioner_module, caplog) -> None:
+    """Allowed-only requests report env.count == env.applied and no drops."""
+    core = _RecordingCoreV1(event_loop_thread_id=-1, ready_after_service_reads={"sandbox-clean": 1, "sandbox-clean-2": 1})
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+    environment = {"DISABLE_JUPYTER": "true", "DISABLE_CODE_SERVER": "true"}
+
+    with caplog.at_level(logging.INFO):
+        provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(sandbox_id="sandbox-clean", thread_id="thread-1", environment=environment))
+        provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(sandbox_id="sandbox-clean-2", thread_id="thread-2", environment=environment))
+
+    messages = [record.getMessage() for record in caplog.records if record.getMessage().startswith("sandbox.provision_requested")]
+    assert len(messages) == 2
+    for message in messages:
+        assert "env.count=2" in message
+        assert "env.applied=2" in message
+        assert "dropped_keys=[]" in message
+    # The hash is stable across requests with the same key set, so operators
+    # can compare sandbox recreations.
+    assert messages[0].split("keys_hash=")[1] == messages[1].split("keys_hash=")[1]
+
+
+def test_sandbox_environment_keys_hash_depends_only_on_key_names(provisioner_module) -> None:
+    first = provisioner_module._sandbox_environment_keys_hash({"B_KEY": "2", "A_KEY": "1"})
+    assert first == provisioner_module._sandbox_environment_keys_hash({"A_KEY": "other", "B_KEY": "values"})
+    assert first == provisioner_module._sandbox_environment_keys_hash({"A_KEY": "1", "B_KEY": "2", "AIO_BASH_MAX_SESSIONS": "999"})
+    assert first != provisioner_module._sandbox_environment_keys_hash({"A_KEY": "1"})
+    assert provisioner_module._sandbox_environment_keys_hash({"AIO_BASH_MAX_SESSIONS": "1"}) == provisioner_module._sandbox_environment_keys_hash({})
+
+
 @pytest.mark.parametrize("capacity", [1, 50, 72])
 def test_provisioner_attests_bash_capacity_from_created_and_reused_pod(monkeypatch, provisioner_module, capacity):
     core = _RecordingCoreV1(event_loop_thread_id=-1)

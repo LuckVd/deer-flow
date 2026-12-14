@@ -330,6 +330,39 @@ def test_create_failure_redacts_key_from_error_and_log(monkeypatch, caplog):
     assert "secret" not in caplog.text
 
 
+def test_operator_provisioner_environment_logs_dropped_key_names_only(caplog):
+    """Gateway-side trims record the key names, never the values (#9295)."""
+    with caplog.at_level(logging.INFO):
+        trimmed = remote_backend_mod.operator_provisioner_environment({"AIO_BASH_MAX_SESSIONS": "80", "MAX_SHELL_SESSIONS": "12", "LOG_LEVEL": "debug"})
+    assert trimmed == {"LOG_LEVEL": "debug"}
+    messages = [record.getMessage() for record in caplog.records if "dropped_keys" in record.getMessage()]
+    assert len(messages) == 1
+    assert "dropped_keys=['AIO_BASH_MAX_SESSIONS', 'MAX_SHELL_SESSIONS']" in messages[0]
+    assert "'80'" not in messages[0]
+    assert "'12'" not in messages[0]
+    assert "debug" not in messages[0]
+
+
+def test_operator_provisioner_environment_logs_nothing_without_drops(caplog):
+    with caplog.at_level(logging.INFO):
+        assert remote_backend_mod.operator_provisioner_environment({"LOG_LEVEL": "debug"}) == {"LOG_LEVEL": "debug"}
+        assert remote_backend_mod.operator_provisioner_environment(None) == {}
+    assert [record for record in caplog.records if "dropped_keys" in record.getMessage()] == []
+
+
+def test_remote_backend_constructor_trims_and_records_reserved_environment_keys(caplog):
+    with caplog.at_level(logging.INFO):
+        backend = RemoteSandboxBackend(
+            "http://provisioner:8002",
+            environment={"AIO_BASH_MAX_SESSIONS": "80", "LOG_LEVEL": "debug"},
+        )
+    assert backend._environment == {"LOG_LEVEL": "debug"}
+    messages = [record.getMessage() for record in caplog.records if "dropped_keys" in record.getMessage()]
+    assert len(messages) == 1
+    assert "AIO_BASH_MAX_SESSIONS" in messages[0]
+    assert "80" not in messages[0]
+
+
 def test_inspect_runtime_failure_redacts_key_from_error(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
     refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
