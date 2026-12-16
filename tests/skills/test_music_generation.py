@@ -35,14 +35,15 @@ def _post_ok(captured):
     return fake_post
 
 
-def test_with_lyrics_payload_and_writes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_with_lyrics_payload_and_writes(monkeypatch, tmp_path, encoding):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     captured = {}
     monkeypatch.setattr(mus.requests, "post", _post_ok(captured))
     spec = tmp_path / "s.json"
     spec.write_text(
         '{"title":"X","prompt":"pop, happy","lyrics":"[verse]\\nla la"}',
-        encoding="utf-8",
+        encoding=encoding,
     )
     out = tmp_path / "o.mp3"
     msg = mus.generate_music(str(spec), str(out))

@@ -158,6 +158,39 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
     assert "Successfully generated image" in msg
 
 
+@pytest.mark.parametrize(
+    ["content", "expected"],
+    [
+        ('{"prompt": "a red apple"}', "a red apple"),
+        ("a red apple", "a red apple"),
+    ],
+    ids=["json-spec", "plain-text"],
+)
+def test_minimax_prompt_file_strips_bom(monkeypatch, tmp_path, content, expected):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    raw = b"PNGBYTES"
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, **kw):
+        captured["json"] = json
+        return FakeResp(
+            {
+                "data": [{"b64_json": base64.b64encode(raw).decode()}],
+                "base_resp": {"status_code": 0, "status_msg": "success"},
+            }
+        )
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    out = tmp_path / "o.jpg"
+    prompt_file = tmp_path / "p.txt"
+    prompt_file.write_text(content, encoding="utf-8-sig")
+
+    img.generate_image(str(prompt_file), [], str(out), "16:9")
+
+    assert captured["json"]["prompt"] == expected
+    assert out.read_bytes() == raw
+
+
 def test_minimax_image_01_uses_legacy_endpoint(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     monkeypatch.setenv("MINIMAX_IMAGE_MODEL", "image-01")

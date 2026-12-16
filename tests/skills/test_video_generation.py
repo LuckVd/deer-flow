@@ -65,7 +65,8 @@ def test_unknown_provider_raises(monkeypatch, tmp_path):
     [{}, {"resolution": "1080P", "duration": 6}],
     ids=["defaults", "overrides"],
 )
-def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_minimax_full_flow(monkeypatch, tmp_path, video_settings, encoding):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     for field, value in video_settings.items():
         monkeypatch.setenv(f"MINIMAX_VIDEO_{field.upper()}", str(value))
@@ -99,7 +100,7 @@ def test_minimax_full_flow(monkeypatch, tmp_path, video_settings):
 
     out = tmp_path / "v.mp4"
     pf = tmp_path / "p.json"
-    pf.write_text("a cat runs", encoding="utf-8")
+    pf.write_text("a cat runs", encoding=encoding)
     msg = vid.generate_video(str(pf), [], str(out), "16:9")
 
     assert out.read_bytes() == b"MP4DATA"

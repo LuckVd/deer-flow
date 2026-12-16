@@ -88,7 +88,8 @@ def test_process_line_minimax_voice_mapping(monkeypatch):
     assert seen["voice_id"] == "female-tianmei"
 
 
-def test_generate_podcast_minimax_end_to_end(monkeypatch, tmp_path):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_generate_podcast_minimax_end_to_end(monkeypatch, tmp_path, encoding):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
 
     def fake_post(url, headers=None, json=None, **kw):
@@ -100,7 +101,7 @@ def test_generate_podcast_minimax_end_to_end(monkeypatch, tmp_path):
     script.write_text(
         '{"title":"T","locale":"en","lines":[{"speaker":"male","paragraph":"a"},'
         '{"speaker":"female","paragraph":"b"}]}',
-        encoding="utf-8",
+        encoding=encoding,
     )
     out = tmp_path / "o.mp3"
     msg = pod.generate_podcast(str(script), str(out), None)

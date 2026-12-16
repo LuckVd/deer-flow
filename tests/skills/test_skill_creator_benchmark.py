@@ -732,3 +732,33 @@ def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
     )
     assert f"<th>{heading}</th>" in html
     assert f">{delta}</td>" in html
+
+
+def test_bom_prefixed_json_inputs_are_aggregated(tmp_path, benchmark_script):
+    eval_dir = tmp_path / "eval-7"
+    run_dir = eval_dir / "with_skill" / "run-1"
+    run_dir.mkdir(parents=True)
+    (eval_dir / "eval_metadata.json").write_bytes(
+        json.dumps({"eval_id": 7, "prompt": "Do the thing"}).encode("utf-8-sig")
+    )
+    (run_dir / "grading.json").write_bytes(
+        json.dumps(
+            {
+                "summary": {"pass_rate": 1.0, "passed": 1, "failed": 0, "total": 1},
+                "execution_metrics": {},
+            }
+        ).encode("utf-8-sig")
+    )
+    (run_dir / "timing.json").write_bytes(
+        json.dumps({"total_duration_seconds": 2.5, "total_tokens": 640}).encode(
+            "utf-8-sig"
+        )
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    run = benchmark["runs"][0]
+    assert run["eval_id"] == 7
+    assert run["result"]["pass_rate"] == 1.0
+    assert run["result"]["tokens"] == 640
+    assert run["result"]["time_seconds"] == 2.5
