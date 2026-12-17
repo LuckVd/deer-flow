@@ -1246,6 +1246,17 @@ class TestAdaptMarkdownForDingtalk:
         assert "```" not in result
         assert "> plain code" in result
 
+    def test_fenced_code_block_crlf_line_endings(self):
+        text = "Before\r\n```python\r\nprint('x')\r\n```\r\nAfter"
+        result = _adapt_markdown_for_dingtalk(text)
+        assert result == "Before\n> **python**\n> print('x')\n\nAfter"
+
+    def test_fenced_code_block_lone_cr_line_endings(self):
+        text = "```\rplain code\r```"
+        result = _adapt_markdown_for_dingtalk(text)
+        assert "```" not in result
+        assert "> plain code" in result
+
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
@@ -1268,6 +1279,11 @@ class TestAdaptMarkdownForDingtalk:
         result = _adapt_markdown_for_dingtalk(text)
         assert "───────────" in result
         assert "---" not in result
+
+    def test_horizontal_rule_crlf_line_endings(self):
+        text = "Above\r\n---\r\nBelow"
+        result = _adapt_markdown_for_dingtalk(text)
+        assert result == "Above\n───────────\nBelow"
 
     def test_supported_markdown_preserved(self):
         text = "# Title\n**bold** and *italic*\n- list item\n> quote\n[link](http://example.com)"
@@ -1297,6 +1313,10 @@ class TestConvertMarkdownTable:
 
     def test_table_in_fenced_code_remains_literal(self):
         text = "```text\n| A | B |\n|---|---|\n| 1 | 2 |\n```"
+        assert _adapt_markdown_for_dingtalk(text) == "> **text**\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n"
+
+    def test_table_in_fenced_code_crlf_remains_literal(self):
+        text = "```text\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n```"
         assert _adapt_markdown_for_dingtalk(text) == "> **text**\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n"
 
     def test_tab_padded_delimiter_cells(self):
