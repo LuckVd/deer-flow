@@ -359,9 +359,10 @@ def test_stream_encoding_is_guarded(monkeypatch):
             return len(text)
 
     stdout, stderr = Narrow(), Narrow()
+    fresh_report = report([entry()], generated_at=dt.datetime.now(dt.UTC).isoformat())
     monkeypatch.setattr(watcher.sys, "stdout", stdout)
     monkeypatch.setattr(watcher.sys, "stderr", stderr)
-    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([entry()]))
+    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: fresh_report)
     monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
     assert watcher.main() == 0
     assert stdout.kwargs["encoding"] == "utf-8"
