@@ -203,6 +203,29 @@ class TestDetectors:
         )
         assert KEY_AWS in messages[0].content
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("我的密钥是sk-proj4bbbbbbbbbbbbbbbbbbbbbbb", r"我的密钥是\[API_KEY_[a-z]{27}\]", id="zh-key-only"),
+            pytest.param("密钥 sk-proj4bbbbbbbbbbbbbbbbbbbbbbb是我的", r"密钥 \[API_KEY_[a-z]{27}\]是我的", id="zh-after"),
+            pytest.param("キーはsk-proj4bbbbbbbbbbbbbbbbbbbbbbbです", r"キーは\[API_KEY_[a-z]{27}\]です", id="ja"),
+            pytest.param("키는 sk-proj4bbbbbbbbbbbbbbbbbbbbbbb이다", r"키는 \[API_KEY_[a-z]{27}\]이다", id="ko"),
+            pytest.param("AWS密钥AKIAIOSFODNN7EXAMPLE重要", r"AWS密钥\[API_KEY_[a-z]{27}\]重要", id="zh-aws"),
+        ],
+    )
+    def test_api_key_adjacent_to_cjk_text_redacted(self, text, expected):
+        # Unicode \b treats CJK as word characters, so the old pattern lost the
+        # whole match next to a CJK label and sent the key through (issue #9836).
+        messages, _ = _run_model_call(_make_middleware(), [HumanMessage(text)])
+        assert re.fullmatch(expected, messages[0].content), messages[0].content
+
+    @pytest.mark.parametrize("text", ["xsk-proj4bbbbbbbbbbbbbbbbbbbbbbb", "1sk-proj4bbbbbbbbbbbbbbbbbbbbbbb"])
+    def test_api_key_after_ascii_word_char_untouched(self, text):
+        # ASCII behavior is unchanged from \b: a leading identifier character
+        # still blocks the match.
+        messages, _ = _run_model_call(_make_middleware(), [HumanMessage(text)])
+        assert messages[0].content == text
+
     def test_credit_card_luhn_valid_redacted(self):
         messages, _ = _run_model_call(
             _make_middleware(),
