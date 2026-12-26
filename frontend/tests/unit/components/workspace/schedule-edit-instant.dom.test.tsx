@@ -111,7 +111,9 @@ test("parent feedback and title-only rerenders retain the original instant", () 
   fireEvent.change(ui.getByLabelText("Run at"), {
     target: { value: "2026-11-01T03:30" },
   });
-  expect(ui.getByRole("status").textContent).toBe("2026-11-01T08:30:00+00:00");
+  // A wall-time edit submits the wall time itself; the server resolves it
+  // in the task's timezone like any cron schedule.
+  expect(ui.getByRole("status").textContent).toBe("2026-11-01T03:30:00");
   // Returning to the original fields must use the original snapshot, not the
   // latest value passed back through initial by the parent.
   fireEvent.change(ui.getByLabelText("Run at"), {
@@ -138,7 +140,7 @@ test("a stored skipped midnight opens at the scheduler's time without rewriting 
 
   fireEvent.change(input, { target: { value: "2026-09-06T02:00" } });
   expect(onChange).toHaveBeenLastCalledWith(
-    once("2026-09-06T05:00:00+00:00", "America/Santiago"),
+    once("2026-09-06T02:00:00", "America/Santiago"),
   );
   fireEvent.change(input, { target: { value: "2026-09-06T01:00" } });
   expect(onChange).toHaveBeenLastCalledWith(initial);
@@ -157,8 +159,9 @@ test("changing timezone recomputes the instant and reverting restores seconds", 
   fireEvent.change(ui.getByRole("combobox"), {
     target: { value: "Asia/Shanghai" },
   });
+  // The wall time stays the wall time; the new zone re-reads it on the server.
   expect(onChange).toHaveBeenLastCalledWith(
-    once("2027-06-01T00:30:00+00:00", "Asia/Shanghai"),
+    once("2027-06-01T08:30:00", "Asia/Shanghai"),
   );
   fireEvent.change(ui.getByRole("combobox"), {
     target: { value: "America/New_York" },
@@ -204,7 +207,7 @@ test("empty create form converts a newly entered date", () => {
     target: { value: "2027-06-01T09:30" },
   });
   expect(onChange).toHaveBeenLastCalledWith(
-    once("2027-06-01T01:30:00+00:00", "Asia/Shanghai"),
+    once("2027-06-01T09:30:00", "Asia/Shanghai"),
   );
 });
 

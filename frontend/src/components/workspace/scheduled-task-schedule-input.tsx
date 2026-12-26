@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,19 +11,26 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { GatewayApiError } from "@/core/api/errors";
 import { useI18n } from "@/core/i18n/hooks";
+import {
+  previewCronSchedule,
+  previewOnceSchedule,
+  type CronPreview,
+  type OncePreview,
+} from "@/core/scheduled-tasks/api";
 import {
   describeSchedule,
   clampIntervalAmount,
   intervalToSeconds,
   maxIntervalAmount,
   minIntervalAmount,
-  onceRunAtInstant,
+  onceStoredWallInput,
   pad2,
   parseCron,
   secondsToInterval,
   serializeCron,
-  utcToZonedLocalInput,
+  wallTimeRunAt,
   WEEKDAYS,
   validZonedLocalToUtcIso,
   type CronParts,
@@ -34,7 +41,118 @@ import {
   type ScheduleType,
   type Weekday,
 } from "@/core/scheduled-tasks/cron";
-import { browserTimeZone } from "@/core/scheduled-tasks/format";
+import {
+  browserTimeZone,
+  formatTaskDateTime,
+} from "@/core/scheduled-tasks/format";
+
+type InstantPreview = {
+  run_at: string;
+  local_time: string;
+};
+
+type PreviewState =
+  | { phase: "idle" }
+  | { phase: "pending"; input: string; data?: InstantPreview }
+  | { phase: "ok"; input: string; data: InstantPreview }
+  | { phase: "invalid"; input: string }
+  | { phase: "unavailable"; input: string };
+
+/** The state only counts while it still describes the current input. */
+function previewFor(state: PreviewState, input: string): PreviewState | null {
+  return "input" in state && state.input === input ? state : null;
+}
+
+/**
+ * Resolve a local input the way the server does: the Gateway answers with
+ * the instant (and its task-zone wall time) from the tz database that
+ * admission and the scheduler use. Debounced; nothing is fetched for an
+ * incomplete or disabled input, and a stale answer never shows.
+ */
+function useServerInstantPreview(
+  body: { run_at?: string; cron?: string; timezone: string },
+  kind: "once" | "cron",
+  enabled: boolean,
+): PreviewState {
+  const [state, setState] = useState<PreviewState>({ phase: "idle" });
+  const key = (kind === "once" ? body.run_at : body.cron)?.trim() ?? "";
+  const input = `${kind}:${key}:${body.timezone}`;
+  useEffect(() => {
+    if (!enabled || !key) {
+      setState({ phase: "idle" });
+      return;
+    }
+    let cancelled = false;
+    setState((prev) => {
+      const usable = previewFor(prev, input);
+      // Keep the previous instant visible while the next one loads.
+      return usable?.phase === "ok"
+        ? ({ phase: "pending", input, data: usable.data } as PreviewState)
+        : { phase: "pending", input };
+    });
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const data =
+            kind === "once"
+              ? await previewOnceSchedule({
+                  run_at: body.run_at ?? "",
+                  timezone: body.timezone,
+                })
+              : await previewCronSchedule({
+                  cron: body.cron ?? "",
+                  timezone: body.timezone,
+                  count: 1,
+                });
+          const instant: InstantPreview | undefined =
+            kind === "once"
+              ? (data as OncePreview)
+              : (data as CronPreview).occurrences?.[0];
+          if (
+            !cancelled &&
+            instant &&
+            typeof instant.run_at === "string" &&
+            typeof instant.local_time === "string"
+          ) {
+            setState({ phase: "ok", input, data: instant });
+          } else if (!cancelled) {
+            setState({ phase: "unavailable", input });
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setState({
+              phase:
+                err instanceof GatewayApiError && err.code === "invalid_schedule"
+                  ? "invalid"
+                  : "unavailable",
+              input,
+            });
+          }
+        }
+      })();
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [enabled, input, kind, key, body.run_at, body.cron, body.timezone]);
+  return state;
+}
+
+/** A value that only updates after it has stopped changing for `delayMs`. */
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
+
+/** "2027-07-15T09:30:00+00:00" → "2027-07-15 09:30"; the server only answers in UTC. */
+function utcLabel(iso: string): string {
+  return iso.replace("T", " ").slice(0, 16);
+}
 
 export type ScheduleValue = {
   schedule_type: ScheduleType;
@@ -123,10 +241,7 @@ export function ScheduledTaskScheduleInput({
   );
   const [runAtLocal, setRunAtLocal] = useState<string>(
     initial.schedule_type === "once" && initial.schedule_spec.run_at
-      ? utcToZonedLocalInput(
-          onceRunAtInstant(initial.schedule_spec.run_at, timezone),
-          timezone,
-        )
+      ? onceStoredWallInput(initial.schedule_spec.run_at, timezone)
       : "",
   );
 
@@ -153,10 +268,87 @@ export function ScheduledTaskScheduleInput({
   );
   const [intervalEdited, setIntervalEdited] = useState(false);
 
-  const onceRunAt = runAtLocal
-    ? validZonedLocalToUtcIso(runAtLocal, timezone)
-    : null;
-  const invalidOnceTime = scheduleType === "once" && !!runAtLocal && !onceRunAt;
+  // A local wall input is resolved by the server in the task's timezone —
+  // the same authority and tz database that evaluate the cron presets — so
+  // "09:30" means one instant whether the task runs once or daily. The form
+  // submits the wall time itself and shows the server's instant; the
+  // browser's own conversion stays only as the immediate gate while the
+  // server is unreachable, never as a second opinion about the instant.
+  const completeRunAt = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(runAtLocal);
+  const oncePreviewInput = useMemo(
+    () => ({
+      runAtLocal: scheduleType === "once" && completeRunAt ? runAtLocal : "",
+      timezone,
+    }),
+    [scheduleType, completeRunAt, runAtLocal, timezone],
+  );
+  const debouncedOnce = useDebouncedValue(oncePreviewInput, 400);
+  const oncePreview = useServerInstantPreview(
+    {
+      run_at: debouncedOnce.runAtLocal
+        ? wallTimeRunAt(debouncedOnce.runAtLocal)
+        : "",
+      timezone: debouncedOnce.timezone,
+    },
+    "once",
+    !!debouncedOnce.runAtLocal,
+  );
+  const oncePreviewState = previewFor(
+    oncePreview,
+    `once:${
+      debouncedOnce.runAtLocal ? wallTimeRunAt(debouncedOnce.runAtLocal) : ""
+    }:${debouncedOnce.timezone}`,
+  );
+  const oncePreviewData =
+    oncePreviewState?.phase === "pending"
+      ? (oncePreviewState.data ?? undefined)
+      : oncePreviewState?.phase === "ok"
+        ? oncePreviewState.data
+        : undefined;
+  const onceServerInvalid =
+    oncePreviewState?.phase === "invalid";
+  const browserOnceInvalid =
+    completeRunAt && !validZonedLocalToUtcIso(runAtLocal, timezone);
+  const invalidOnceTime =
+    scheduleType === "once" &&
+    !!runAtLocal &&
+    (browserOnceInvalid || onceServerInvalid) &&
+    !oncePreviewData;
+
+  const cronExpr =
+    preset === "custom" ? (parts.raw ?? "") : serializeCron(preset, parts);
+  const cronPreviewInput = useMemo(
+    () => ({
+      cron: scheduleType === "cron" ? cronExpr.trim() : "",
+      timezone,
+    }),
+    [scheduleType, cronExpr, timezone],
+  );
+  const debouncedCron = useDebouncedValue(cronPreviewInput, 400);
+  const cronPreview = useServerInstantPreview(
+    { cron: debouncedCron.cron, timezone: debouncedCron.timezone },
+    "cron",
+    !!debouncedCron.cron,
+  );
+  const cronPreviewState = previewFor(
+    cronPreview,
+    `cron:${debouncedCron.cron}:${debouncedCron.timezone}`,
+  );
+  const cronPreviewData =
+    cronPreviewState && (cronPreviewState.phase === "ok" || cronPreviewState.phase === "pending")
+      ? (cronPreviewState.data ?? undefined)
+      : undefined;
+  const serverInstant =
+    scheduleType === "once"
+      ? oncePreviewData
+      : cronPreviewData;
+
+  // The value the form submits for a wall-time edit: naive ISO the server
+  // resolves in the task's zone, or nothing while the local time is invalid.
+  const onceRunAt =
+    scheduleType === "once" && runAtLocal && !invalidOnceTime
+      ? wallTimeRunAt(runAtLocal)
+      : null;
 
   // Hold the latest onChange in a ref so the effect below does not depend on
   // it. This avoids a re-render loop: if the parent passes an inline
@@ -518,6 +710,26 @@ export function ScheduledTaskScheduleInput({
           ? labels.apiErrors.invalidSchedule
           : preview}
       </div>
+      {serverInstant && (
+        <div
+          className="text-muted-foreground text-xs"
+          data-testid="schedule-preview-instant"
+        >
+          {labels.fields.serverInstant
+            .replace(
+              "{utc}",
+              utcLabel(serverInstant.run_at),
+            )
+            .replace(
+              "{local}",
+              formatTaskDateTime(serverInstant.local_time, {
+                timeZone: timezone,
+                locale,
+              }),
+            )
+            .replace("{timezone}", timezone)}
+        </div>
+      )}
       {scheduleType === "interval" &&
         (intervalUnit === "seconds" ||
           minIntervalAmount(intervalUnit, minIntervalSeconds) > 1) && (

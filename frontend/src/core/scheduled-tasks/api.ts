@@ -208,3 +208,68 @@ export async function deleteScheduledTask(
   }
   return response.json();
 }
+
+export type OncePreview = {
+  /** The instant admission stores and the scheduler fires. */
+  run_at: string;
+  /** The same instant as wall time in the task's timezone. */
+  local_time: string;
+};
+
+/**
+ * Ask the Gateway what a one-time `run_at` resolves to: a wall time is read
+ * in the task's timezone with the server's tz database — the same rules that
+ * evaluate cron — so the form can show the exact instant before saving.
+ */
+export async function previewOnceSchedule(body: {
+  run_at: string;
+  timezone: string;
+}): Promise<OncePreview> {
+  const response = await fetch(scheduledTasksUrl("/preview-once"), {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    await throwGatewayApiError(
+      response,
+      `Failed to preview one-time schedule: ${response.statusText}`,
+    );
+  }
+  return response.json();
+}
+
+export type CronPreviewOccurrence = {
+  run_at: string;
+  local_time: string;
+};
+
+export type CronPreview = {
+  cron: string;
+  timezone: string;
+  start_at: string;
+  occurrences: CronPreviewOccurrence[];
+};
+
+/**
+ * Ask the Gateway when a cron schedule next fires, evaluated with the
+ * server's tz database; `count` capped at 10 by the endpoint.
+ */
+export async function previewCronSchedule(body: {
+  cron: string;
+  timezone: string;
+  count?: number;
+}): Promise<CronPreview> {
+  const response = await fetch(scheduledTasksUrl("/preview-cron"), {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    await throwGatewayApiError(
+      response,
+      `Failed to preview cron schedule: ${response.statusText}`,
+    );
+  }
+  return response.json();
+}

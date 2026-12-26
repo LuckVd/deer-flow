@@ -28,7 +28,7 @@ from app.gateway.deps import (
 )
 from app.gateway.routers.auth import require_session_source
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
-from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, resolve_local_datetime, validate_scheduled_task_create, validate_scheduled_task_update
 from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
@@ -309,6 +309,47 @@ async def preview_cron_schedule(request: Request, body: CronPreviewRequest):
         raise _authentication_required()
     reference = body.start_at if body.start_at is not None else datetime.now(UTC)
     return await asyncio.to_thread(_preview_cron, body, reference)
+
+
+class OncePreviewRequest(BaseModel):
+    run_at: datetime
+    timezone: str = Field(min_length=1, max_length=128)
+
+
+class OncePreviewResponse(BaseModel):
+    # The instant admission will store and the scheduler will fire; UTC for a
+    # submitted offset, the zone's reading of a submitted wall time.
+    run_at: datetime
+    # The same instant as wall time in the task's timezone, so the client can
+    # compare it against its own rendering without shipping a tz database.
+    local_time: datetime
+
+
+def _preview_once(body: OncePreviewRequest) -> OncePreviewResponse:
+    """Resolve a one-time run_at exactly as admission and the scheduler would.
+
+    A wall time with no offset is read in the task's timezone — the same
+    installed tz database that evaluates cron expressions — so a local input
+    and the equivalent cron agree even when the client's rules differ. A
+    skipped wall time is rejected here with the same coded error admission
+    raises.
+    """
+    try:
+        instant = resolve_local_datetime(body.run_at, validate_timezone(body.timezone))
+    except (ValueError, OverflowError) as exc:
+        raise scheduler_error(422, "invalid_schedule", f"Cannot preview one-time schedule: {exc}") from exc
+    zone = ZoneInfo(body.timezone)
+    return OncePreviewResponse(run_at=instant, local_time=instant.astimezone(zone))
+
+
+@router.post("/scheduled-tasks/preview-once", response_model=OncePreviewResponse)
+@require_permission("threads", "read")
+async def preview_once_schedule(request: Request, body: OncePreviewRequest):
+    """Preview the instant a one-time run_at resolves to, without creating a task."""
+    user = await get_optional_user_from_request(request)
+    if user is None:
+        raise _authentication_required()
+    return await asyncio.to_thread(_preview_once, body)
 
 
 @router.get("/scheduled-tasks")

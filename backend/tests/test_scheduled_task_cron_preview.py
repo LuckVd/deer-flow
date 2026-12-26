@@ -177,3 +177,71 @@ async def test_preview_first_occurrence_matches_task_creation_at_same_clock(clie
     body = scheduled_tasks.ScheduledTaskCreateRequest(title="Example", prompt="Example", schedule_type="cron", schedule_spec={"cron": PAYLOAD["cron"]}, timezone=PAYLOAD["timezone"])
     await call_unwrapped(scheduled_tasks.create_scheduled_task, request=request, body=body)
     assert repo.create.await_args.kwargs["next_run_at"] == datetime.fromisoformat(response.json()["occurrences"][0]["run_at"])
+
+
+# A one-time preview must resolve a wall time in the task's zone with the
+# same installed tz database admission and the scheduler use, so the form
+# can show the exact instant before saving without shipping tz data.
+ONCE_URL = "/api/scheduled-tasks/preview-once"
+ONCE_PAYLOAD = {"run_at": "2027-07-15T09:30:00", "timezone": "Asia/Shanghai"}
+
+
+@pytest.mark.asyncio
+async def test_preview_once_resolves_wall_time_in_task_zone(client):
+    response = await client.post(ONCE_URL, json=ONCE_PAYLOAD)
+    assert response.status_code == 200, response.text
+    # Asia/Shanghai has a fixed offset, so the instants are tzdata-version stable.
+    assert response.json() == {
+        "run_at": "2027-07-15T01:30:00Z",
+        "local_time": "2027-07-15T09:30:00+08:00",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_at", "expected_run_at", "expected_local"),
+    [
+        # An explicit offset is an instant: kept, not re-read in the zone.
+        ("2027-07-15T09:30:00+09:00", "2027-07-15T00:30:00Z", "2027-07-15T08:30:00+08:00"),
+        ("2027-07-15T09:30:00Z", "2027-07-15T09:30:00Z", "2027-07-15T17:30:00+08:00"),
+        # Minute precision survives like admission keeps it.
+        ("2027-07-15T09:30", "2027-07-15T01:30:00Z", "2027-07-15T09:30:00+08:00"),
+    ],
+)
+async def test_preview_once_keeps_explicit_instants_and_normalizes(client, run_at, expected_run_at, expected_local):
+    response = await client.post(ONCE_URL, json={"run_at": run_at, "timezone": "Asia/Shanghai"})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["run_at"] == expected_run_at
+    assert data["local_time"] == expected_local
+
+
+@pytest.mark.asyncio
+async def test_preview_once_rejects_nonexistent_wall_time_like_admission(client):
+    # 02:30 does not exist on the 2027 spring-forward day in New York; the
+    # coded error matches what creating a task with the same run_at raises.
+    response = await client.post(ONCE_URL, json={"run_at": "2027-03-14T02:30:00", "timezone": "America/New_York"})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "invalid_schedule"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [{"timezone": "Not/A_Zone"}, {"timezone": "../UTC"}, {"timezone": ""}, {"run_at": "not-a-date"}])
+async def test_preview_once_rejects_invalid_inputs(client, override):
+    response = await client.post(ONCE_URL, json={**ONCE_PAYLOAD, **override})
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_preview_once_is_advisory_about_past_times(client):
+    # The preview resolves; only admission rejects a past once schedule.
+    response = await client.post(ONCE_URL, json={"run_at": "2020-01-01T09:30:00", "timezone": "Asia/Shanghai"})
+    assert response.status_code == 200, response.text
+    assert response.json()["run_at"] == "2020-01-01T01:30:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth", "status"), [("anonymous", 401), ("denied", 403)])
+async def test_preview_once_enforces_authentication_and_read_permission(client, auth, status):
+    response = await client.post(ONCE_URL, json=ONCE_PAYLOAD, headers={"x-test-auth": auth})
+    assert response.status_code == status

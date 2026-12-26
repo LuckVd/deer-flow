@@ -687,6 +687,35 @@ export function onceRunAtInstant(runAt: string, timezone: string): string {
   }
 }
 
+/**
+ * The `run_at` the form submits for a wall-time input: naive ISO
+ * ("2027-07-15T09:30:00") that admission and the scheduler resolve in the
+ * task's timezone — the same authority and tz database that evaluate cron
+ * expressions. Submitting a browser-computed instant instead would pin a
+ * second interpretation of "09:30" that can disagree with the cron reading
+ * whenever the browser's tz rules differ from the server's.
+ */
+export function wallTimeRunAt(localValue: string): string {
+  return `${localValue}:00`;
+}
+
+/**
+ * Render a stored one-time `run_at` as the datetime-local wall value. A wall
+ * time with an explicit time is exactly what the server resolves in the
+ * task's zone, so it passes through verbatim — converting it through the
+ * browser's rules first could shift the shown time when the zones' rules
+ * differ. A value with an offset is an instant and is rendered in
+ * `timezone`; a bare date is midnight in the task's zone as the server reads
+ * it, shown through the browser's conversion like the schedule line does.
+ */
+export function onceStoredWallInput(runAt: string, timezone: string): string {
+  const value = runAt.trim();
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(value)) {
+    return `${value.slice(0, 10)}T${value.slice(11, 16)}`;
+  }
+  return utcToZonedLocalInput(onceRunAtInstant(value, timezone), timezone);
+}
+
 /** Validate minute-precision YYYY-MM-DDTHH:mm input; invalid or skipped wall times return null. */
 export function validZonedLocalToUtcIso(
   localValue: string,

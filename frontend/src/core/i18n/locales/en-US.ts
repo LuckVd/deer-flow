@@ -1335,6 +1335,8 @@ export const enUS: Translations = {
       runAt: "Run at",
       invalidRunAt:
         "This local time does not exist in the selected timezone. Choose another time.",
+      serverInstant:
+        "Runs at {utc} UTC ({local} in {timezone})",
       timezone: "Timezone",
       intervalAmount: "Every",
       intervalUnit: "Interval unit",

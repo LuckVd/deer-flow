@@ -8,10 +8,12 @@ import {
   intervalToSeconds,
   minIntervalAmount,
   onceRunAtInstant,
+  onceStoredWallInput,
   parseCron,
   secondsToInterval,
   serializeCron,
   utcToZonedLocalInput,
+  wallTimeRunAt,
   zonedLocalToUtcIso,
   type CronParts,
 } from "@/core/scheduled-tasks/cron";
@@ -834,5 +836,50 @@ describe("describeTaskSchedule for a chat-created one-time task", () => {
         }).text,
       ).toBe(expected);
     }
+  });
+});
+
+describe("wallTimeRunAt", () => {
+  test("submits the naive wall time the server resolves in the task's zone", () => {
+    expect(wallTimeRunAt("2027-07-15T09:30")).toBe("2027-07-15T09:30:00");
+  });
+});
+
+describe("onceStoredWallInput", () => {
+  test("passes a stored wall time through verbatim in every zone", () => {
+    // The server resolves the wall time in the task's zone; converting it
+    // through the browser's rules first could shift the shown time when the
+    // two tz databases disagree, so no conversion happens here.
+    for (const timezone of ["UTC", "Asia/Shanghai", "America/New_York"]) {
+      expect(onceStoredWallInput("2027-07-15T09:30", timezone)).toBe(
+        "2027-07-15T09:30",
+      );
+      expect(onceStoredWallInput("2027-07-15T09:30:00", timezone)).toBe(
+        "2027-07-15T09:30",
+      );
+    }
+  });
+
+  test("reads a stored date through the task's-zone conversion", () => {
+    // A bare date is midnight in the task's zone as the server reads it; the
+    // form shows the same wall time the schedule line derives from it.
+    expect(onceStoredWallInput("2026-12-07", "America/New_York")).toBe(
+      utcToZonedLocalInput(
+        zonedLocalToUtcIso("2026-12-07T00:00", "America/New_York"),
+        "America/New_York",
+      ),
+    );
+    expect(onceStoredWallInput("2026-12-07", "America/New_York")).toBe(
+      "2026-12-07T00:00",
+    );
+  });
+
+  test("renders a stored instant in the task's zone", () => {
+    expect(
+      onceStoredWallInput("2027-07-15T13:30:00+00:00", "America/New_York"),
+    ).toBe(utcToZonedLocalInput("2027-07-15T13:30:00+00:00", "America/New_York"));
+    expect(
+      onceStoredWallInput("2027-07-15T13:30:00+00:00", "America/New_York"),
+    ).toBe("2027-07-15T09:30");
   });
 });

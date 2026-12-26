@@ -1123,6 +1123,7 @@ export interface Translations {
       cronPlaceholder: string;
       runAt: string;
       invalidRunAt: string;
+      serverInstant: string;
       timezone: string;
       intervalAmount: string;
       intervalUnit: string;

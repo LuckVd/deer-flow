@@ -8,9 +8,13 @@ for (const mode of ["create", "edit"] as const) {
   }) => {
     const writes: Record<string, unknown>[] = [];
     page.on("request", (request) => {
+      // Exact task create/update only: the form's debounced schedule
+      // previews POST under /api/scheduled-tasks/preview-* and must not count.
       if (
         request.method() === (mode === "create" ? "POST" : "PATCH") &&
-        new URL(request.url()).pathname.includes("/api/scheduled-tasks")
+        /\/api\/scheduled-tasks(\/(?!preview)[^/]+)?\/?$/.test(
+          new URL(request.url()).pathname,
+        )
       ) {
         writes.push(request.postDataJSON() as Record<string, unknown>);
       }
@@ -76,8 +80,11 @@ for (const mode of ["create", "edit"] as const) {
     await expect(submit).toBeEnabled();
     await submit.click();
     await expect.poll(() => writes.length).toBe(1);
+    // The wall time is submitted as-is: the Gateway resolves it in the
+    // task's timezone with the same tz database that evaluates cron, so the
+    // local input and the equivalent cron cannot disagree.
     expect(writes[0]).toMatchObject({
-      schedule_spec: { run_at: "2027-03-14T07:30:00+00:00" },
+      schedule_spec: { run_at: "2027-03-14T03:30:00" },
       timezone: "America/New_York",
     });
     expect(writes[0]).not.toHaveProperty("invalidRunAt");

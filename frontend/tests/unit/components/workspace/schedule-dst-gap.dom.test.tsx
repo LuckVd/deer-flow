@@ -50,9 +50,9 @@ test.each([
     ]);
     fireEvent.change(input, { target: { value: "2027-03-14T03:30" } });
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(emitted.at(-1)?.schedule_spec.run_at).toBe(
-      "2027-03-14T07:30:00+00:00",
-    );
+    // The wall time is submitted as-is; the Gateway resolves it in the
+    // task's timezone with the same rules that evaluate cron.
+    expect(emitted.at(-1)?.schedule_spec.run_at).toBe("2027-03-14T03:30:00");
     fireEvent.change(input, { target: { value: "" } });
     expect(emitted.at(-1)?.schedule_spec).toEqual({});
   },
