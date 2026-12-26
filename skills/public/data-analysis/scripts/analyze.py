@@ -21,6 +21,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -701,6 +702,25 @@ def _lossy_map_key_type(column_type: object) -> str | None:
     return None
 
 
+def _fetch_merged_map_key(key: object) -> str | None:
+    """Return the boundary text a key shares with an infinite DATE or TIMESTAMP.
+
+    fetchall() converts DATE 'infinity' to date.max and '-infinity' to date.min
+    (TIMESTAMP likewise), so a MAP entry keyed by an infinity collides with the
+    entry keyed by the finite extreme and the dict has already lost one of them
+    before the export sees it. A surviving key at either boundary therefore
+    cannot prove the fetched entries are complete; ordinary key values are
+    unaffected, which is why this stays a value check instead of a type check.
+    """
+    if isinstance(key, datetime):
+        boundary = key in (datetime.max, datetime.min)
+    elif isinstance(key, date):
+        boundary = key in (date.max, date.min)
+    else:
+        return None
+    return str(key) if boundary else None
+
+
 def _json_key(key: object, column: str) -> str:
     """Return the text a JSON object key is written as."""
     if isinstance(key, str):
@@ -716,6 +736,17 @@ def _json_value(value: object, column: str) -> object:
     if isinstance(value, dict):
         converted: dict[str, object] = {}
         for key, item in value.items():
+            boundary = _fetch_merged_map_key(key)
+            if boundary:
+                raise ValueError(
+                    "JSON export requires MAP keys that stay distinct after fetch; "
+                    f"column {column!r} has key {boundary!r}, which an infinite DATE "
+                    "or TIMESTAMP also fetches as, so entries may have merged and "
+                    "been lost during fetch. CAST the MAP keys to one plain type, "
+                    "such as VARCHAR, or use "
+                    f"map_entries({_quote_identifier(column)}) in SQL, so every "
+                    "entry stays visible."
+                )
             name = _json_key(key, column)
             if name in converted:
                 raise ValueError(

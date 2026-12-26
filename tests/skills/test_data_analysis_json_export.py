@@ -321,6 +321,50 @@ def test_json_export_rejects_maps_whose_keys_python_can_merge(
     assert output.read_bytes() == original if existing else not output.exists()
 
 
+# fetchall() converts DATE 'infinity' to date.max ('-infinity' to date.min,
+# TIMESTAMP likewise), so each MAP below collides one entry into the other and
+# the surviving key is the boundary value both origins share.
+_INFINITE_COLLISIONS = [
+    ("MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])", "9999-12-31"),
+    ("MAP([DATE '-infinity', DATE '0001-01-01'], [17, 23])", "0001-01-01"),
+    (
+        "MAP([TIMESTAMP 'infinity', TIMESTAMP '9999-12-31 23:59:59.999999'], [17, 23])",
+        "9999-12-31 23:59:59.999999",
+    ),
+    (
+        "MAP([TIMESTAMP '-infinity', TIMESTAMP '0001-01-01 00:00:00'], [17, 23])",
+        "0001-01-01 00:00:00",
+    ),
+    (
+        "MAP {'k': MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])}",
+        "9999-12-31",
+    ),
+    ("[MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23])]", "9999-12-31"),
+]
+
+
+@pytest.mark.parametrize("expression, boundary", _INFINITE_COLLISIONS)
+@pytest.mark.parametrize("existing", [False, True])
+def test_json_export_rejects_keys_an_infinite_value_also_fetches_as(
+    analysis, tmp_path, expression, boundary, existing
+):
+    output = tmp_path / "result.json"
+    original = b'[ {"previous": "keep me"}]\n'
+    if existing:
+        output.write_bytes(original)
+
+    with duckdb.connect() as con:
+        with pytest.raises(ValueError) as error:
+            analysis["action_query"](con, f"SELECT {expression} AS m", {}, str(output))
+
+    assert str(error.value).startswith(
+        "JSON export requires MAP keys that stay distinct after fetch; column 'm'"
+    )
+    assert f"key {boundary!r}" in str(error.value)
+    assert 'map_entries("m")' in str(error.value) and "VARCHAR" in str(error.value)
+    assert output.read_bytes() == original if existing else not output.exists()
+
+
 @pytest.mark.parametrize("pair", [(date(2024, 1, 2), "2024-01-02"), (1, "1")])
 def test_json_export_rejects_distinct_keys_with_the_same_json_text(
     analysis, tmp_path, pair
@@ -343,6 +387,18 @@ def test_json_export_rejects_distinct_keys_with_the_same_json_text(
             f"map_entries({_LOSSY_MAPS[0]})",
             [{"key": 1.5, "value": 17}, {"key": 1.5, "value": 23}],
         ),
+        (
+            "MAP([DATE '2024-01-02', DATE '2025-06-30'], [17, 23])",
+            {"2024-01-02": 17, "2025-06-30": 23},
+        ),
+        (
+            "MAP([TIMESTAMP '2024-01-02 03:04:05', TIMESTAMP '2025-06-30 07:08:09'], [17, 23])",
+            {"2024-01-02T03:04:05": 17, "2025-06-30T07:08:09": 23},
+        ),
+        (
+            "CAST(MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS MAP(VARCHAR, INTEGER))",
+            {"infinity": 17, "9999-12-31": 23},
+        ),
     ],
 )
 def test_json_export_keeps_maps_whose_entries_stay_distinct(
@@ -362,6 +418,11 @@ def test_json_export_keeps_maps_whose_entries_stay_distinct(
         (
             "SELECT id * 1.00000000000000000001 AS ratio FROM input",
             "DECIMAL value 1.00000000000000000001 cannot be exported",
+        ),
+        (
+            "SELECT cardinality(m) AS entries, m FROM "
+            "(SELECT MAP([DATE 'infinity', DATE '9999-12-31'], [17, 23]) AS m FROM input)",
+            "JSON export requires MAP keys that stay distinct after fetch",
         ),
     ],
 )

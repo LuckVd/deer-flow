@@ -63,6 +63,13 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   keys with the same UTC time can merge before row checks. The check reads
   the result column types and fails before the output file is opened; the error
   suggests `map_entries(<column>)` or a CAST of the keys.
+- **JSON export rejects MAP keys that an infinite DATE or TIMESTAMP also
+  fetches as.** `DATE 'infinity'` fetches as `date.max`, the same value as
+  `9999-12-31`, so a boundary key may have overwritten the entry it collided
+  with before the export runs. The check sees the surviving key's value and
+  fails before the output file is opened; ordinary date and timestamp keys
+  keep working, and CASTing the keys to VARCHAR also separates `"infinity"`
+  from the finite extreme.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.
