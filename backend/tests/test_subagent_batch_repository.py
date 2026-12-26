@@ -316,6 +316,102 @@ async def test_manual_retry_adds_to_the_failed_attempts_token_usage(tmp_path) ->
     assert [entry["total_tokens"] for entry in await repo.list_item_token_usage(user_id="user-1", updated_since=now + timedelta(seconds=1))] == [30]
 
 
+async def _store_token_usage(repo: SubagentBatchRepository, item_id: str, token_usage) -> None:
+    """Rewrite the stored usage dictionary directly, to shape legacy records."""
+    async with get_session_factory()() as session:
+        item = await session.get(SubagentBatchItemRow, item_id)
+        assert item is not None
+        item.token_usage = token_usage
+        await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_usage", "expected_entries"),
+    [
+        pytest.param(
+            {"input_tokens": 700, "total_tokens": 700},
+            [("model-a", 700, False), ("model-b", 300, True)],
+            id="totals-only",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 700,
+                "total_tokens": 700,
+                "attempts": [],
+            },
+            [("model-a", 700, False), ("model-b", 300, True)],
+            id="empty-attempts-list",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 700,
+                "total_tokens": 700,
+                "attempts": [{"at": "__SPENT__", "by_model": {"model-a": {"input_tokens": 200, "total_tokens": 200}}}],
+            },
+            [("model-a", 200, False), ("model-a", 500, False), ("model-b", 300, True)],
+            id="partial-details",
+        ),
+    ],
+)
+async def test_manual_retry_keeps_legacy_usage_on_its_day_and_model(tmp_path, stored_usage, expected_entries) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+    spent = datetime.now(UTC) - timedelta(days=3)
+    failed = (await repo.claim_items(now=spent, lease_owner="worker-1", lease_seconds=60, limit=1))[0]
+    await _finalize(repo, failed["id"], "worker-1", succeeded=False, token_usage=None, at=spent)
+    # A legacy record: totals (possibly beyond stored attempt details) without
+    # per-attempt detail, dated only by the item's completion time.
+    for attempt in stored_usage.get("attempts") or []:
+        if attempt.get("at") == "__SPENT__":
+            attempt["at"] = spent.isoformat()
+    await _store_token_usage(repo, failed["id"], stored_usage)
+
+    now = datetime.now(UTC)
+    assert await repo.list_item_token_usage(user_id="user-1", updated_since=now - timedelta(seconds=5)) == []
+    assert await repo.retry_item("batch-1", failed["id"], user_id="user-1") is not None
+    # While the retry is pending, no legacy token has moved to the retry day.
+    assert await repo.list_item_token_usage(user_id="user-1", updated_since=now - timedelta(seconds=5)) == []
+    again = (await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1))[0]
+    assert await repo.finalize_item(
+        again["id"],
+        lease_owner="worker-2",
+        succeeded=True,
+        result="done",
+        result_preview="done",
+        result_truncated=False,
+        error=None,
+        stop_reason=None,
+        token_usage={"input_tokens": 300, "total_tokens": 300},
+        model_name="model-b",
+        completed_at=now + timedelta(seconds=2),
+    )
+
+    # The aggregate survives; the legacy portion keeps its day and model, and
+    # only the retry's own tokens are attributed to the retry day.
+    stored = (await repo.list_items("batch-1", user_id="user-1"))[0]["token_usage"]
+    assert {key: stored[key] for key in ("input_tokens", "total_tokens")} == {"input_tokens": 1000, "total_tokens": 1000}
+    entries = await repo.list_item_token_usage(user_id="user-1")
+    assert [(entry["model_name"], entry["total_tokens"], entry["at"].date() == now.date()) for entry in entries] == expected_entries
+    assert [entry["total_tokens"] for entry in await repo.list_item_token_usage(user_id="user-1", updated_since=now)] == [300]
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_leaves_detailed_usage_untouched(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+    spent = datetime.now(UTC) - timedelta(days=3)
+    failed = (await repo.claim_items(now=spent, lease_owner="worker-1", lease_seconds=60, limit=1))[0]
+    await _finalize(repo, failed["id"], "worker-1", succeeded=False, token_usage={"input_tokens": 700, "total_tokens": 700}, at=spent)
+
+    assert await repo.retry_item("batch-1", failed["id"], user_id="user-1") is not None
+    stored = (await repo.list_items("batch-1", user_id="user-1"))[0]["token_usage"]
+    # Usage already carrying attempt details is not re-pinned or duplicated.
+    assert len(stored["attempts"]) == 1
+    assert stored["attempts"][0]["by_model"] == {"model-a": {"input_tokens": 700, "total_tokens": 700}}
+    assert await repo.list_item_token_usage(user_id="user-1", updated_since=datetime.now(UTC) - timedelta(seconds=5)) == []
+
+
 @pytest.mark.asyncio
 async def test_item_token_usage_lists_items_with_usage_by_owner_thread_and_time(tmp_path) -> None:
     repo = await _repo(tmp_path)

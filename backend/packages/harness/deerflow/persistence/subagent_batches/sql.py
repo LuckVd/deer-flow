@@ -231,6 +231,40 @@ def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fal
     return entries
 
 
+def _pin_legacy_usage(token_usage: Any, model_name: str | None, fallback_at: datetime | None) -> dict[str, Any] | None:
+    """Move usage without attempt details into ``attempts`` ahead of a retry reset.
+
+    The usage views date top-level totals not covered by ``attempts`` by the
+    item's ``completed_at else updated_at``. A manual retry clears the former
+    and advances the latter, which would move that portion to the retry day
+    and to whatever model the retry ends up using. Pinning it as one attempt
+    entry at its last available date and model keeps the daily and per-model
+    reports stable while the item is pending and after it finalizes. Returns
+    None when nothing is dated by the fallback, so the stored usage passes
+    through unchanged; the totals never change.
+    """
+    if not isinstance(token_usage, dict) or fallback_at is None:
+        return None
+    if fallback_at.tzinfo is None:
+        fallback_at = fallback_at.replace(tzinfo=UTC)
+    covered = {key: 0 for key in _USAGE_COUNTERS}
+    for _at, by_model in _attempt_models(token_usage.get("attempts"), fallback_at):
+        for usage in by_model.values():
+            if isinstance(usage, dict):
+                for key in _USAGE_COUNTERS:
+                    covered[key] += _usage_count(usage.get(key))
+    rest = {key: _usage_count(token_usage.get(key)) - covered[key] for key in _USAGE_COUNTERS}
+    if not any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
+        return None
+    attempts = token_usage.get("attempts")
+    pinned = dict(token_usage)
+    pinned["attempts"] = [
+        *(attempts if isinstance(attempts, list) else []),
+        {"at": coerce_iso(fallback_at), "by_model": {model_name or "unknown": {key: value for key, value in rest.items() if value > 0}}},
+    ]
+    return pinned
+
+
 class SubagentBatchRepository:
     """Durable batch/item state with lease-based multi-worker claiming."""
 
@@ -1369,7 +1403,12 @@ class SubagentBatchRepository:
             # SQLite ignores FOR UPDATE. Advance the generation with the reset
             # so a stale read stays stale even if the next attempt fails again.
             generation = item.retry_generation
-            changed = await session.execute(
+            # The reset clears completed_at and advances updated_at. Usage
+            # without attempt details is dated by those fields, so pin it to
+            # its last date and model in the same write or it would resurface
+            # on the retry day (and on the retry's model once it finalizes).
+            pinned_usage = _pin_legacy_usage(item.token_usage, item.model_name, item.completed_at or item.updated_at)
+            reset = (
                 update(SubagentBatchItemRow)
                 .where(
                     SubagentBatchItemRow.id == item_id,
@@ -1397,6 +1436,9 @@ class SubagentBatchRepository:
                 )
                 .execution_options(synchronize_session=False)
             )
+            if pinned_usage is not None:
+                reset = reset.values(token_usage=pinned_usage)
+            changed = await session.execute(reset)
             if changed.rowcount != 1:
                 return None
             await session.refresh(item)
